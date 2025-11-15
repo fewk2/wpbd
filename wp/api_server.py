@@ -3,11 +3,15 @@ Flask API 服务器
 提供HTTP API接口，可在Linux服务器上无头运行
 """
 import os
+import sys
 import csv
 import json
-from flask import Flask, request, jsonify
+from dataclasses import dataclass
+from functools import wraps
+from typing import Dict, Any, Mapping, Optional
+
+from flask import Flask, request, jsonify, g
 from flask_cors import CORS
-from typing import Dict, Any
 import io
 from dotenv import load_dotenv
 
@@ -18,174 +22,321 @@ CORS(app)  # 允许跨域请求
 
 # 全局服务实例（多账户）
 services: Dict[str, CoreService] = {}
-current_account: str = None
-config: Dict[str, Any] = {}
-api_secret_key: str = None
-accounts: Dict[str, str] = {}  # 账户名 -> Cookie
 
 
-def load_config():
-    """加载配置文件"""
-    global config
-    config_path = os.path.join(appdata_dir(), 'settings.json')
-    if os.path.exists(config_path):
-        with open(config_path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-    else:
-        # 默认配置
-        config = {
-            'throttle': {
-                'jitter_ms_min': 500,
-                'jitter_ms_max': 1500,
-                'ops_per_window': 50,
-                'window_sec': 60,
-                'window_rest_sec': 20,
-                'max_consecutive_failures': 5,
-                'pause_sec_on_failure': 60,
-                'backoff_factor': 1.5,
-                'cooldown_on_errno_-62_sec': 120
-            }
-        }
-    return config
+@dataclass
+class AccountCredentials:
+    name: str
+    cookie: str
+    source: str
+    persisted_path: str
 
 
-def save_cookie(cookie: str):
-    """保存Cookie到文件"""
-    cookie_path = os.path.join(appdata_dir(), 'cookie.txt')
-    with open(cookie_path, 'w', encoding='utf-8') as f:
-        f.write(cookie)
+@dataclass
+class AccountsConfig:
+    api_secret_key: str
+    default_account: Optional[str]
+    accounts: Dict[str, AccountCredentials]
 
 
-def load_cookie():
-    """从文件加载Cookie"""
-    cookie_path = os.path.join(appdata_dir(), 'cookie.txt')
-    if os.path.exists(cookie_path):
-        with open(cookie_path, 'r', encoding='utf-8') as f:
-            return f.read().strip()
+class AccountConfigError(Exception):
+    """账户配置异常"""
+
+
+accounts_config = AccountsConfig(
+    api_secret_key="default_insecure_key",
+    default_account=None,
+    accounts={}
+)
+
+
+def cookie_storage_dir() -> str:
+    """返回用于存储持久化 Cookie 的目录"""
+    base_dir = os.path.join(appdata_dir(), 'cookies')
+    os.makedirs(base_dir, exist_ok=True)
+    return base_dir
+
+
+def cookie_storage_path(account: str) -> str:
+    """返回指定账户的持久化 Cookie 路径"""
+    safe_name = account.replace('/', '_')
+    return os.path.join(cookie_storage_dir(), f'{safe_name}.txt')
+
+
+def save_cookie(account: str, cookie: str) -> str:
+    """将Cookie保存到持久化文件，返回保存路径"""
+    path = cookie_storage_path(account)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(cookie.strip())
+    return path
+
+
+def load_persisted_cookie(account: str) -> Optional[str]:
+    """读取持久化的 Cookie"""
+    path = cookie_storage_path(account)
+    if os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            value = f.read().strip()
+            return value or None
     return None
 
 
-def load_accounts():
-    """从环境变量加载所有账户"""
-    global accounts, api_secret_key
+def load_config() -> Dict[str, Any]:
+    """加载Throttle等配置"""
+    config_path = os.path.join(appdata_dir(), 'settings.json')
+    if os.path.exists(config_path):
+        with open(config_path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {
+        'throttle': {
+            'jitter_ms_min': 500,
+            'jitter_ms_max': 1500,
+            'ops_per_window': 50,
+            'window_sec': 60,
+            'window_rest_sec': 20,
+            'max_consecutive_failures': 5,
+            'pause_sec_on_failure': 60,
+            'backoff_factor': 1.5,
+            'cooldown_on_errno_-62_sec': 120,
+        }
+    }
 
-    # 加载API密钥
-    api_secret_key = os.getenv('API_SECRET_KEY')
-    if not api_secret_key:
-        print("⚠️ 警告：未设置API_SECRET_KEY，建议设置以增强安全性")
-        api_secret_key = "default_insecure_key"
 
-    # 加载账户配置
-    # 格式：ACCOUNT_{账户名}_COOKIE
-    for key, value in os.environ.items():
-        if key.startswith('ACCOUNT_') and key.endswith('_COOKIE'):
-            # 提取账户名：ACCOUNT_MAIN_COOKIE -> main
-            account_name = key[8:-7].lower()  # 去掉 ACCOUNT_ 和 _COOKIE
-            accounts[account_name] = value
-            print(f"✅ 加载账户: {account_name}")
+config: Dict[str, Any] = load_config()
+
+
+def load_accounts_config(env: Optional[Mapping[str, str]] = None) -> AccountsConfig:
+    """
+    加载并验证账户配置
+    :param env: 可选的环境变量映射，便于测试
+    :return: AccountsConfig
+    :raises AccountConfigError: 配置不合法时抛出
+    """
+    if env is None:
+        load_dotenv()
+        env_map = dict(os.environ)
+    else:
+        env_map = dict(env)
+
+    accounts: Dict[str, AccountCredentials] = {}
+    inline_accounts = set()
+
+    file_keys = sorted(
+        key for key in env_map.keys()
+        if key.startswith('ACCOUNT_') and key.endswith('_COOKIE_FILE')
+    )
+    for key in file_keys:
+        raw_name = key[len('ACCOUNT_'):-len('_COOKIE_FILE')].strip()
+        if not raw_name:
+            continue
+        account_name = raw_name.lower()
+        file_path = os.path.expanduser((env_map[key] or '').strip())
+        if not file_path:
+            raise AccountConfigError(f"{key} 为空，无法加载账户 {account_name} 的 Cookie 文件。")
+        if not os.path.exists(file_path):
+            raise AccountConfigError(f"找不到账户 {account_name} 的 Cookie 文件: {file_path}")
+        with open(file_path, 'r', encoding='utf-8') as f:
+            cookie = f.read().strip()
+        if not cookie:
+            raise AccountConfigError(f"账户 {account_name} 的 Cookie 文件 {file_path} 为空。")
+        accounts[account_name] = AccountCredentials(
+            name=account_name,
+            cookie=cookie,
+            source=f'file:{file_path}',
+            persisted_path=cookie_storage_path(account_name),
+        )
+
+    cookie_keys = sorted(
+        key for key in env_map.keys()
+        if key.startswith('ACCOUNT_') and key.endswith('_COOKIE')
+    )
+    for key in cookie_keys:
+        raw_name = key[len('ACCOUNT_'):-len('_COOKIE')].strip()
+        if not raw_name:
+            continue
+        account_name = raw_name.lower()
+        cookie_value = (env_map[key] or '').strip()
+        if not cookie_value:
+            raise AccountConfigError(f"账户 {account_name} 的环境变量 {key} 为空。")
+        accounts[account_name] = AccountCredentials(
+            name=account_name,
+            cookie=cookie_value,
+            source=f'env:{key}',
+            persisted_path=cookie_storage_path(account_name),
+        )
+        inline_accounts.add(account_name)
 
     if not accounts:
-        print("⚠️ 未找到账户配置，请在.env中配置 ACCOUNT_xxx_COOKIE")
+        raise AccountConfigError("未找到任何账户配置。请设置 ACCOUNT_<NAME>_COOKIE 或 ACCOUNT_<NAME>_COOKIE_FILE 环境变量。")
 
-    return len(accounts) > 0
+    for name, entry in accounts.items():
+        if name in inline_accounts:
+            continue
+        persisted_cookie = load_persisted_cookie(name)
+        if persisted_cookie:
+            entry.cookie = persisted_cookie
+            entry.source = f'persisted:{entry.persisted_path}'
+
+    default_account = env_map.get('DEFAULT_ACCOUNT')
+    if default_account:
+        default_account = default_account.strip().lower()
+    elif 'main' in accounts:
+        default_account = 'main'
+    else:
+        default_account = sorted(accounts.keys())[0]
+
+    if default_account not in accounts:
+        raise AccountConfigError(
+            f"DEFAULT_ACCOUNT={default_account} 不在已配置的账户列表中: {', '.join(sorted(accounts.keys()))}"
+        )
+
+    api_key = env_map.get('API_SECRET_KEY')
+    if not api_key:
+        print("⚠️ 警告：未设置API_SECRET_KEY，建议设置以增强安全性")
+        api_key = "default_insecure_key"
+
+    return AccountsConfig(
+        api_secret_key=api_key,
+        default_account=default_account,
+        accounts=accounts,
+    )
+
+
+def configure_accounts(settings: AccountsConfig) -> None:
+    """应用账户配置到全局状态"""
+    global accounts_config, services
+    accounts_config = settings
+    services = {}
+    for entry in settings.accounts.values():
+        print(f"✅ 加载账户: {entry.name} ({entry.source})")
+    if settings.default_account:
+        print(f"🎯 默认账户: {settings.default_account}")
+
+
+def update_account_cookie(account: str, cookie: str, source: str = 'runtime:login') -> None:
+    """更新账户cookie并刷新持久化文件"""
+    global services
+    cleaned = (cookie or '').strip()
+    if not cleaned:
+        raise AccountConfigError('Cookie 不能为空')
+
+    if account not in accounts_config.accounts:
+        raise AccountConfigError(f"Account '{account}' 未在配置中定义")
+
+    entry = accounts_config.accounts[account]
+    entry.cookie = cleaned
+    entry.source = source
+    entry.persisted_path = save_cookie(account, cleaned)
+    # 清理旧的服务实例，触发重新登录
+    services.pop(account, None)
 
 
 def verify_api_key(request_key: str) -> bool:
     """验证API密钥"""
-    return request_key == api_secret_key
+    return request_key == accounts_config.api_secret_key
 
 
-def get_service(account: str = None) -> CoreService:
-    """获取或创建指定账户的服务实例"""
-    global services, current_account
+def get_service(account: Optional[str] = None) -> Optional[CoreService]:
+    """
+    获取或创建指定账户的服务实例
+    :param account: 账户名，若为 None 则使用默认账户
+    :return: CoreService 实例，若失败返回 None
+    """
+    global services
 
-    # 如果没有指定账户，使用默认账户
     if not account:
-        account = os.getenv('DEFAULT_ACCOUNT', 'main')
+        account = accounts_config.default_account or 'main'
 
-    # 如果该账户的服务已存在且已登录，直接返回
+    account = account.lower()
+
     if account in services and services[account].adapter:
-        current_account = account
         return services[account]
 
-    # 获取该账户的Cookie
-    if account not in accounts:
+    if account not in accounts_config.accounts:
+        print(f"❌ 账户 '{account}' 不在配置中")
         return None
 
-    cookie = accounts[account]
-
-    # 创建并登录服务实例
-    service = CoreService(cookie, config)
-    success, _ = service.login(cookie)
+    credentials = accounts_config.accounts[account]
+    service = CoreService(credentials.cookie, config)
+    success, error_msg = service.login(credentials.cookie)
 
     if success:
         services[account] = service
-        current_account = account
         print(f"✅ 账户 '{account}' 登录成功")
         return service
     else:
-        print(f"❌ 账户 '{account}' 登录失败")
+        print(f"❌ 账户 '{account}' 登录失败: {error_msg}")
         return None
 
 
-def auto_login():
-    """自动登录（从保存的Cookie）- 兼容旧版本"""
-    global services
+def _resolve_account_from_request() -> Optional[str]:
+    """从请求中解析 account 参数"""
+    account = None
+    if request.method in {'POST', 'PUT', 'PATCH'}:
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+            account = payload.get('account')
+        if account is None and request.form:
+            account = request.form.get('account')
+    if account is None:
+        account = request.args.get('account')
+    return account.lower() if account else None
 
-    # 如果已经有服务实例，返回True
-    if services:
-        return True
 
-    # 尝试登录默认账户
-    default_account = os.getenv('DEFAULT_ACCOUNT', 'main')
-    service = get_service(default_account)
+def require_auth_and_account(func=None, *, require_service: bool = True):
+    """
+    装饰器：验证API密钥并解析账户
 
-    return service is not None
+    - 默认会注入 service 参数
+    - 当 require_service=False 时，仅校验账户合法性，调用者需要使用 flask.g 获取账户
+    """
+    def decorator(f):
+        @wraps(f)
+        def wrapped(*args, **kwargs):
+            api_key = request.headers.get('X-API-Key')
+            if not api_key or not verify_api_key(api_key):
+                return jsonify({
+                    'success': False,
+                    'error': 'Invalid or missing API key'
+                }), 401
 
+            account = _resolve_account_from_request()
+            if not account:
+                account = accounts_config.default_account
 
-def require_auth_and_account(f):
-    """装饰器：验证API密钥并获取账户服务"""
-    from functools import wraps
+            if not account:
+                return jsonify({
+                    'success': False,
+                    'error': 'Account must be specified'
+                }), 401
 
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        # 1. 验证API密钥
-        api_key = request.headers.get('X-API-Key')
-        if not api_key or not verify_api_key(api_key):
-            return jsonify({
-                'success': False,
-                'error': 'Invalid or missing API key'
-            }), 401
+            if account not in accounts_config.accounts:
+                return jsonify({
+                    'success': False,
+                    'error': f'Unknown account: {account}'
+                }), 401
 
-        # 2. 获取账户名（支持多种方式）
-        account = None
-        if request.method in ['POST', 'PUT']:
-            # 尝试从JSON获取
-            if request.content_type and 'application/json' in request.content_type:
-                data = request.get_json(silent=True) or {}
-                account = data.get('account')
-            # 尝试从form data获取
-            elif request.form:
-                account = request.form.get('account')
-            # 尝试从query参数获取
-            else:
-                account = request.args.get('account')
-        else:
-            # GET/DELETE等方法从query参数获取
-            account = request.args.get('account')
+            service = None
+            if require_service:
+                service = get_service(account)
+                if not service:
+                    return jsonify({
+                        'success': False,
+                        'error': f'Account not found or login failed: {account}'
+                    }), 401
 
-        # 3. 获取服务实例
-        service = get_service(account)
-        if not service:
-            return jsonify({
-                'success': False,
-                'error': f'Account not found or login failed: {account or "default"}'
-            }), 401
+            g.account = account
+            g.service = service
 
-        # 4. 将服务实例传递给路由函数
-        return f(service, *args, **kwargs)
+            if require_service:
+                return f(service, *args, **kwargs)
+            return f(*args, **kwargs)
 
-    return decorated_function
+        return wrapped
+
+    if callable(func):
+        return decorator(func)
+    return decorator
 
 
 @app.route('/api/health', methods=['GET'])
@@ -194,59 +345,65 @@ def health_check():
     return jsonify({
         'status': 'ok',
         'message': 'BaiduPan API服务运行正常',
-        'accounts': list(accounts.keys())
+        'accounts': list(accounts_config.accounts.keys()),
+        'default_account': accounts_config.default_account
     })
 
 
 @app.route('/api/login', methods=['POST'])
+@require_auth_and_account(require_service=False)
 def login():
     """
-    登录接口（可选）
-    请求体: {"cookie": "BDUSS=..."} 或 {} (使用已保存的cookie)
+    登录接口（已弃用，保留用于向后兼容）
+    请求体: {"cookie": "BDUSS=..."} 可选
+
+    推荐使用：在环境变量中配置 ACCOUNT_xxx_COOKIE，然后直接调用其他API
     """
-    global service
-
     data = request.get_json() or {}
-
-    # 如果已经登录，直接返回成功
-    if service and service.adapter:
-        return jsonify({
-            'success': True,
-            'message': '已登录'
-        })
-
-    # 获取cookie（优先使用请求中的，否则尝试自动登录）
-    cookie = data.get('cookie')
+    account = g.account
+    cookie = (data.get('cookie') or '').strip()
 
     if cookie:
-        # 使用提供的cookie登录
-        service = CoreService(cookie, config)
-        success, error_msg = service.login(cookie)
-
-        if success:
-            # 保存Cookie到文件，下次自动登录
-            save_cookie(cookie)
-            return jsonify({
-                'success': True,
-                'message': '登录成功'
-            })
-        else:
+        try:
+            update_account_cookie(account, cookie, 'runtime:login')
+        except AccountConfigError as exc:
             return jsonify({
                 'success': False,
-                'error': error_msg
-            }), 401
-    else:
-        # 没有提供cookie，尝试自动登录
-        if auto_login():
-            return jsonify({
-                'success': True,
-                'message': '自动登录成功'
-            })
-        else:
-            return jsonify({
-                'success': False,
-                'error': '请提供cookie参数或配置环境变量BAIDU_COOKIE'
+                'error': str(exc)
             }), 400
+
+        service = get_service(account)
+        if service:
+            return jsonify({
+                'success': True,
+                'message': f'账户 {account} 登录成功',
+                'account': account
+            })
+        return jsonify({
+            'success': False,
+            'error': f'账户 {account} 登录失败'
+        }), 401
+
+    existing_service = services.get(account)
+    if existing_service and existing_service.adapter:
+        return jsonify({
+            'success': True,
+            'message': f'账户 {account} 已登录',
+            'account': account
+        })
+
+    service = get_service(account)
+    if service:
+        return jsonify({
+            'success': True,
+            'message': f'账户 {account} 已尝试登录',
+            'account': account
+        })
+
+    return jsonify({
+        'success': False,
+        'error': f'账户 {account} 登录失败，请提供新的 cookie'
+    }), 401
 
 
 @app.route('/api/transfer/import', methods=['POST'])
@@ -319,26 +476,19 @@ def import_transfer_tasks(service):
 
 
 @app.route('/api/transfer/add', methods=['POST'])
-def add_transfer_task():
+@require_auth_and_account
+def add_transfer_task(service):
     """
     添加单个转存任务
+    Headers: X-API-Key: your_secret_key
     请求体:
     {
+        "account": "main",        # 可选，不填则使用默认账户
         "share_link": "https://pan.baidu.com/s/xxx",
         "share_password": "abc",  # 可选
-        "target_path": "/path"     # 可选
+        "target_path": "/path"    # 可选
     }
     """
-    global service
-
-    # 自动登录检查
-    if not service:
-        if not auto_login():
-            return jsonify({
-                'success': False,
-                'error': '请先登录'
-            }), 401
-
     data = request.get_json()
     if not data or 'share_link' not in data:
         return jsonify({
@@ -722,38 +872,38 @@ def process_single(service):
 
 
 if __name__ == '__main__':
-    # 加载.env文件
-    load_dotenv()
-
-    # 加载配置
-    load_config()
-
-    # 加载所有账户
-    print("="*50)
+    print("=" * 50)
     print("百度网盘API服务 - 多账户版")
-    print("="*50)
-    load_accounts()
+    print("=" * 50)
 
-    # 尝试自动登录默认账户
-    default_account = os.getenv('DEFAULT_ACCOUNT')
-    if default_account:
-        print(f"\n正在自动登录默认账户: {default_account}")
-        service = get_service(default_account)
-        if service:
-            print(f"✅ 默认账户 '{default_account}' 已自动登录")
+    try:
+        settings = load_accounts_config()
+        configure_accounts(settings)
+    except AccountConfigError as e:
+        print(f"❌ 账户配置错误: {e}")
+        sys.exit(1)
+
+    if accounts_config.default_account:
+        print(f"\n正在自动登录默认账户: {accounts_config.default_account}")
+        svc = get_service(accounts_config.default_account)
+        if svc:
+            print(f"✅ 默认账户已登录")
         else:
-            print(f"❌ 默认账户 '{default_account}' 登录失败")
+            print(f"⚠️ 默认账户登录失败，将在首次调用时重试")
 
-    # 启动服务器
     port = int(os.getenv('PORT', 5000))
     host = os.getenv('HOST', '0.0.0.0')
 
-    print(f"\n" + "="*50)
+    print(f"\n" + "=" * 50)
     print(f"启动API服务器...")
     print(f"监听地址: {host}:{port}")
     print(f"健康检查: http://{host}:{port}/api/health")
-    print(f"API密钥: {api_secret_key[:10]}...{api_secret_key[-4:]}")
-    print(f"可用账户: {', '.join(accounts.keys())}")
-    print("="*50 + "\n")
+    key = accounts_config.api_secret_key
+    if len(key) > 14:
+        print(f"API密钥: {key[:10]}...{key[-4:]}")
+    else:
+        print(f"API密钥: {key}")
+    print(f"可用账户: {', '.join(sorted(accounts_config.accounts.keys()))}")
+    print("=" * 50 + "\n")
 
     app.run(host=host, port=port, debug=False)
