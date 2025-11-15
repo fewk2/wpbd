@@ -5,13 +5,15 @@ Flask API 服务器
 import os
 import csv
 import json
-from flask import Flask, request, jsonify
+from datetime import datetime
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 from typing import Dict, Any
 import io
 from dotenv import load_dotenv
 
 from core_service import CoreService, appdata_dir
+from log_repository import LogRepository, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 
 app = Flask(__name__)
 CORS(app)  # 允许跨域请求
@@ -22,6 +24,17 @@ current_account: str = None
 config: Dict[str, Any] = {}
 api_secret_key: str = None
 accounts: Dict[str, str] = {}  # 账户名 -> Cookie
+
+# 全局日志存储库（共享）
+log_repository = LogRepository()
+
+LOG_LEVEL_ORDER = ['DEBUG', 'INFO', 'SUCCESS', 'WARNING', 'ERROR']
+
+
+def _parse_bool(value: Any) -> bool:
+    if value is None:
+        return False
+    return str(value).lower() in ('1', 'true', 'yes', 'on')
 
 
 def load_config():
@@ -115,7 +128,7 @@ def get_service(account: str = None) -> CoreService:
     cookie = accounts[account]
 
     # 创建并登录服务实例
-    service = CoreService(cookie, config)
+    service = CoreService(cookie, config, account=account, log_repository=log_repository)
     success, _ = service.login(cookie)
 
     if success:
@@ -719,6 +732,219 @@ def process_single(service):
             'success': False,
             'error': f'处理异常: {str(e)}'
         }), 500
+
+
+@app.route('/api/logs/query', methods=['GET'])
+@require_auth_and_account
+def query_logs(service):
+    """查询结构化日志，支持过滤、分页、导出与尾随模式"""
+    repo = getattr(service, 'log_repo', log_repository)
+
+    level_param = request.args.get('level') or request.args.get('levels')
+    levels = level_param
+    source = request.args.get('source')
+    keyword = request.args.get('keyword')
+    start_time = request.args.get('start_time') or request.args.get('from')
+    end_time = request.args.get('end_time') or request.args.get('to')
+    operation_type = request.args.get('operation_type') or request.args.get('operationType')
+    session_tag = request.args.get('session_tag') or request.args.get('session')
+    include_all = _parse_bool(request.args.get('include_all'))
+
+    account_param = request.args.get('account') or service.account
+    account_filter = request.args.get('account_filter')
+    if not include_all:
+        account_filter = account_filter or account_param
+
+    tail_token_value = request.args.get('tail_token') or request.args.get('last_id')
+    try:
+        tail_token = int(tail_token_value) if tail_token_value is not None else None
+    except ValueError:
+        return jsonify({'success': False, 'error': 'tail_token 必须是整数'}), 400
+
+    page = request.args.get('page', default=1, type=int) or 1
+    page = max(page, 1)
+    page_size = request.args.get('page_size', default=DEFAULT_PAGE_SIZE, type=int) or DEFAULT_PAGE_SIZE
+    page_size = max(1, min(page_size, MAX_PAGE_SIZE))
+    if tail_token is not None:
+        page = 1  # 尾随模式忽略页码
+
+    output_format = (request.args.get('format') or 'json').lower()
+    export_requested = _parse_bool(request.args.get('export'))
+
+    filters = {
+        'levels': levels,
+        'source': source,
+        'keyword': keyword,
+        'start_time': start_time,
+        'end_time': end_time,
+        'operation_type': operation_type,
+        'account': account_filter,
+        'session_tag': session_tag,
+        'tail_token': tail_token
+    }
+
+    try:
+        records, total, level_counts, next_token, has_more = repo.query(
+            page=page,
+            page_size=page_size,
+            **filters
+        )
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'查询日志失败: {exc}'}), 500
+
+    export_filters = {k: v for k, v in filters.items() if v is not None}
+
+    if output_format == 'csv':
+        csv_payload = repo.export_csv(**export_filters)
+        filename = f"logs_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+        return Response(
+            csv_payload,
+            mimetype='text/csv; charset=utf-8',
+            headers={'Content-Disposition': f'attachment; filename={filename}'}
+        )
+
+    if export_requested and output_format == 'json':
+        json_payload = repo.export_json(**export_filters)
+        filename = f"logs_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
+        return Response(
+            json_payload,
+            mimetype='application/json; charset=utf-8',
+            headers={'Content-Disposition': f'attachment; filename={filename}'}
+        )
+
+    level_summary = {level: level_counts.get(level, 0) for level in LOG_LEVEL_ORDER}
+    for level, count in level_counts.items():
+        if level not in level_summary:
+            level_summary[level] = count
+
+    total_pages = (total + page_size - 1) // page_size if total else 0
+
+    response_payload = {
+        'success': True,
+        'data': {
+            'logs': records,
+            'pagination': {
+                'page': page,
+                'page_size': page_size,
+                'total': total,
+                'total_pages': total_pages,
+                'page_count': len(records),
+                'has_more': has_more
+            },
+            'stats': {
+                'total': total,
+                'level_counts': level_summary
+            },
+            'tail': {
+                'requested_token': tail_token,
+                'next_token': next_token,
+                'has_more': has_more
+            },
+            'filters': {k: v for k, v in filters.items() if v is not None}
+        }
+    }
+
+    if levels is not None:
+        response_payload['data']['filters']['levels'] = levels
+
+    return jsonify(response_payload)
+
+
+@app.route('/api/logs/export', methods=['GET'])
+@require_auth_and_account
+def export_logs(service):
+    """导出日志到JSON或CSV文件"""
+    repo = getattr(service, 'log_repo', log_repository)
+
+    levels = request.args.get('level') or request.args.get('levels')
+    source = request.args.get('source')
+    keyword = request.args.get('keyword')
+    start_time = request.args.get('start_time') or request.args.get('from')
+    end_time = request.args.get('end_time') or request.args.get('to')
+    operation_type = request.args.get('operation_type')
+    session_tag = request.args.get('session_tag')
+    include_all = _parse_bool(request.args.get('include_all'))
+
+    account_param = request.args.get('account') or service.account
+    account_filter = request.args.get('account_filter')
+    if not include_all:
+        account_filter = account_filter or account_param
+
+    output_format = (request.args.get('format') or 'json').lower()
+
+    filters = {
+        'levels': levels,
+        'source': source,
+        'keyword': keyword,
+        'start_time': start_time,
+        'end_time': end_time,
+        'operation_type': operation_type,
+        'account': account_filter,
+        'session_tag': session_tag
+    }
+    export_filters = {k: v for k, v in filters.items() if v is not None}
+
+    try:
+        if output_format == 'csv':
+            csv_payload = repo.export_csv(**export_filters)
+            filename = f"logs_export_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+            return Response(
+                csv_payload,
+                mimetype='text/csv; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename={filename}'}
+            )
+        else:
+            json_payload = repo.export_json(**export_filters)
+            filename = f"logs_export_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
+            return Response(
+                json_payload,
+                mimetype='application/json; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename={filename}'}
+            )
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'导出日志失败: {exc}'}), 500
+
+
+@app.route('/api/logs/stats', methods=['GET'])
+@require_auth_and_account
+def get_log_stats(service):
+    """获取日志统计信息"""
+    repo = getattr(service, 'log_repo', log_repository)
+    try:
+        stats = repo.stats()
+        return jsonify({'success': True, 'data': stats})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'获取统计信息失败: {exc}'}), 500
+
+
+@app.route('/api/logs/clear', methods=['POST'])
+@require_auth_and_account
+def clear_logs(service):
+    """清除所有日志"""
+    repo = getattr(service, 'log_repo', log_repository)
+    try:
+        repo.clear()
+        return jsonify({'success': True, 'message': '日志已清空'})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'清空日志失败: {exc}'}), 500
+
+
+@app.route('/api/logs/prune', methods=['POST'])
+@require_auth_and_account
+def prune_logs(service):
+    """清理旧日志"""
+    repo = getattr(service, 'log_repo', log_repository)
+    data = request.get_json() or {}
+    days = data.get('days', 30)
+    try:
+        deleted_count = repo.prune(days=days)
+        return jsonify({
+            'success': True,
+            'message': f'已删除 {deleted_count} 条旧日志',
+            'deleted_count': deleted_count
+        })
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'清理日志失败: {exc}'}), 500
 
 
 if __name__ == '__main__':

@@ -6,11 +6,11 @@ import os
 import time
 import random
 import threading
-import sqlite3
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Callable
 
 from baidu_pan_adapter import BaiduPanAdapter, ERROR_CODES, generate_random_password
+from log_repository import LogRepository
 
 
 # 定义应该直接跳过的错误码（不重试，直接标记为跳过）
@@ -541,9 +541,11 @@ class ShareWorker(threading.Thread):
 class CoreService:
     """核心业务服务 - 管理转存和分享队列"""
 
-    def __init__(self, cookie: str = None, config: Dict[str, Any] = None):
+    def __init__(self, cookie: str = None, config: Dict[str, Any] = None, account: Optional[str] = None,
+                 log_repository: Optional[LogRepository] = None):
         self.cookie = cookie
         self.config = config or {}
+        self.account = account or 'default'
         self.adapter = None
         self.throttler = Throttler(self.config)
 
@@ -557,17 +559,102 @@ class CoreService:
 
         # 回调函数
         self.log_callback: Optional[Callable] = None
+        self._log_listeners: List[Callable[[Dict[str, Any]], None]] = []
+        
+        # 日志存储库
+        self.log_repo = log_repository or LogRepository()
 
     def set_log_callback(self, callback: Callable):
         """设置日志回调函数"""
         self.log_callback = callback
 
-    def log(self, message: str):
-        """记录日志"""
+    def add_log_listener(self, callback: Callable[[Dict[str, Any]], None]):
+        """注册结构化日志监听器"""
+        if callback not in self._log_listeners:
+            self._log_listeners.append(callback)
+
+    def remove_log_listener(self, callback: Callable[[Dict[str, Any]], None]):
+        """移除日志监听器"""
+        if callback in self._log_listeners:
+            self._log_listeners.remove(callback)
+
+    def _infer_level(self, message: str, fallback: str = 'INFO') -> str:
+        text = (message or '').lower()
+        if any(token in message for token in ['❌', '失败', '异常']) or 'error' in text:
+            return 'ERROR'
+        if any(token in message for token in ['⚠', '警告']) or 'warn' in text:
+            return 'WARNING'
+        if any(token in message for token in ['✅', '🎉', '成功']) or 'success' in text:
+            return 'SUCCESS'
+        return fallback
+
+    def log(self, message: str, level: str = 'INFO', source: str = 'core_service', 
+            operation_type: Optional[str] = None, context: Optional[Dict[str, Any]] = None):
+        """
+        记录日志（同时输出到console和存储到数据库）
+        
+        参数:
+            message: 日志消息
+            level: 日志级别 (INFO, WARNING, ERROR, DEBUG, SUCCESS)
+            source: 日志来源 (core_service, adapter, transfer_worker, share_worker, api, recursive)
+            operation_type: 操作类型 (transfer, share, recursive, login, list_dir, etc.)
+            context: 上下文信息字典
+        """
+        # 输出到console（保持原有行为）
+        entry: Optional[Dict[str, Any]] = None
+
         if self.log_callback:
             self.log_callback(message)
-        else:
+        elif not self._log_listeners:
             print(f"[{now_str()}] {message}")
+        
+        # 智能推断日志级别（如果未明确指定）
+        actual_level = self._infer_level(message, level or 'INFO')
+        
+        # 存储到数据库
+        try:
+            entry = self.log_repo.insert(
+                level=actual_level,
+                source=source,
+                message=message,
+                account=self.account,
+                operation_type=operation_type,
+                context=context,
+                session_tag=self.session_tag
+            )
+            # 广播给监听器
+            for listener in self._log_listeners:
+                try:
+                    listener(entry)
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[ERROR] 日志存储失败: {str(e)}")
+        
+        return entry
+
+    def log_transfer(self, message: str, level: str = 'INFO', source: str = 'core_service',
+                     context: Optional[Dict[str, Any]] = None):
+        return self.log(message, level=level, source=source, operation_type='transfer', context=context)
+
+    def log_share(self, message: str, level: str = 'INFO', source: str = 'core_service',
+                  context: Optional[Dict[str, Any]] = None):
+        return self.log(message, level=level, source=source, operation_type='share', context=context)
+
+    def log_recursive(self, message: str, level: str = 'INFO', source: str = 'core_service',
+                      context: Optional[Dict[str, Any]] = None):
+        return self.log(message, level=level, source=source, operation_type='recursive', context=context)
+
+    def _make_operation_logger(self, source: str, operation_type: str, default_level: str = 'INFO'):
+        def _logger(message: str, level_override: Optional[str] = None, context: Optional[Dict[str, Any]] = None):
+            self.log(
+                message,
+                level=level_override or default_level,
+                source=source,
+                operation_type=operation_type,
+                context=context
+            )
+        return _logger
 
     def login(self, cookie: str) -> Tuple[bool, str]:
         """
@@ -583,15 +670,15 @@ class CoreService:
             success = self.adapter.init(cookie)
 
             if success:
-                self.log("登录成功")
+                self.log("登录成功", level='SUCCESS', operation_type='login')
                 return True, ""
             else:
                 error_msg = "登录失败，Cookie无效或已过期"
-                self.log(error_msg)
+                self.log(error_msg, level='ERROR', operation_type='login')
                 return False, error_msg
         except Exception as e:
             error_msg = f"登录异常: {str(e)}"
-            self.log(error_msg)
+            self.log(error_msg, level='ERROR', operation_type='login')
             return False, error_msg
 
     def add_transfer_tasks_from_csv(self, csv_data: List[Dict[str, str]], default_target_path: str = '/批量转存') -> int:
